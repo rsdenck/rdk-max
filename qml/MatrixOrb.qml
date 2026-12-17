@@ -4,7 +4,7 @@ import "."
 Canvas {
     id: orb
     property bool animate: true
-    property string voiceState: "Repouso" // Repouso | Ouvindo | Falando | Executando | Falha
+    property string voiceState: "Repouso" // Repouso | Ouvindo | Pensando | Executando | Falando | Falha
     property real inputLevel: 0
     property real outputLevel: 0
     property real phase: 0
@@ -26,7 +26,7 @@ Canvas {
         interval: 45
         repeat: true
         running: orb.animate && orb.visible
-        onTriggered: orb.phase = (orb.phase + (orb.voiceState === "Repouso" ? 0.014 : orb.voiceState === "Executando" ? 0.13 : 0.055) + orb.level * 0.09) % (Math.PI * 2)
+        onTriggered: orb.phase = (orb.phase + (orb.voiceState === "Repouso" ? 0.014 : (orb.voiceState === "Executando" || orb.voiceState === "Pensando") ? 0.14 : 0.065) + orb.level * 0.09) % (Math.PI * 2)
     }
 
     onPaint: {

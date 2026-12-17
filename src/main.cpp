@@ -442,7 +442,7 @@ class MatrixBridge : public QObject {
       QString line = QString::fromUtf8(vbuf.left(nl)).trimmed();
       vbuf.remove(0, nl + 1);
       if (line.isEmpty()) continue;
-      if (line == "READY") { m_ready = true; emit voiceReadyChanged(); syncWakeName(); logLine("voice_ready"); }
+      if (line == "READY") { m_ready = true; emit voiceReadyChanged(); logLine("voice_ready"); }
       else if (line.startsWith("LEVEL ")) { bool ok=false; double v=line.mid(6).toDouble(&ok); if(ok && qAbs(v-m_level)>0.005){ m_level=v; emit micLevelChanged(); } }
       else if (line.startsWith("PART ")) { m_partial = line.mid(5); emit partialChanged(); }
       else if (line.startsWith("FINAL ")) { logLine("final: " + line.mid(6)); }
@@ -457,18 +457,18 @@ class MatrixBridge : public QObject {
         QString t = line.mid(5).trimmed();
         m_partial.clear(); emit partialChanged();
         if (!t.isEmpty()) {
-          m_state = "executando"; emit voiceStateChanged();
+          m_state = "pensando"; emit voiceStateChanged();
           emit heard(t);
           logLine("cmd_voice: " + t);
           processInput(t, true);
-          if (m_state != "ouvindo") { m_state = "repouso"; emit voiceStateChanged(); }
         }
       }
       else if (line.startsWith("STATE ")) {
         QString st = line.mid(6).trimmed();
         if (st.startsWith("wake:")) { logLine("wake_set:" + st.mid(5)); }
         else if (st.startsWith("source:")) { logLine("source:" + st.mid(7)); }
-        else { m_state = st; emit voiceStateChanged(); }
+        else if (st.startsWith("source_try:")) { logLine("source_try:" + st.mid(11)); }
+        else if (st == "ouvindo" || st == "repouso") { m_state = st; emit voiceStateChanged(); }
       }
       else if (line.startsWith("ERROR ")) { emit actionLog(QString("[voz] %1").arg(line)); logLine(line); }
     }
@@ -480,6 +480,9 @@ public:
     connect(&shell, &QProcess::readyReadStandardOutput, this, [this]{ emit runOutput(QString::fromUtf8(shell.readAllStandardOutput())); });
     connect(&shell, &QProcess::readyReadStandardError, this, [this]{ emit runOutput(QString::fromUtf8(shell.readAllStandardError())); });
     connect(&shell, QOverload<int,QProcess::ExitStatus>::of(&QProcess::finished), this, [this](int code, QProcess::ExitStatus){ emit runFinished(code); });
+    connect(&speech, QOverload<int,QProcess::ExitStatus>::of(&QProcess::finished), this, [this](int, QProcess::ExitStatus){
+      if (m_state == "falando") { m_state = "repouso"; emit voiceStateChanged(); }
+    });
     connect(&askWatcher, &QFutureWatcher<QString>::finished, this, [this]{
       QString res = askWatcher.result();
       handleAiReply(res);
@@ -524,6 +527,7 @@ public:
   Q_INVOKABLE void say(QString s) {
     s = s.trimmed();
     if (s.isEmpty()) return;
+    m_state = "falando"; emit voiceStateChanged();
     if (speech.state() != QProcess::NotRunning) { speech.kill(); speech.waitForFinished(100); }
     QStringList args;
     args << "-v" << m_ttsVoice << "-s" << QString::number(m_ttsRate) << "-p" << QString::number(m_ttsPitch) << s;
@@ -547,6 +551,7 @@ public:
     const QString n = normalize(t);
     if (n == "parar" || n == "pare" || n == "silencio" || n == "silêncio") {
       if (speech.state()!=QProcess::NotRunning) speech.kill();
+      m_state = "repouso"; emit voiceStateChanged();
       m_lastReply = "Silêncio."; emit lastReplyChanged(); emit replyReady(m_lastReply);
       logLine("silence");
       return;
@@ -565,6 +570,7 @@ public:
     if (prompt.isEmpty() || m_busy) return;
     m_lastUserPrompt = prompt;
     m_agentRounds = 0;
+    m_state = "pensando"; emit voiceStateChanged();
     m_busy = true; emit busyChanged();
     QJsonObject ctx;
     ctx["assistant_name"] = m_name;

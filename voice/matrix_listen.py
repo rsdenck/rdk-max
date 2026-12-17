@@ -3,8 +3,11 @@
 import os, sys, json, math, struct, subprocess, threading, unicodedata, time, shutil
 
 MODEL = os.environ.get("MATRIX_MODEL") or os.path.expanduser("~/.local/share/matrix/model")
-LOG_PATH = os.environ.get("MATRIX_VOICE_LOG", os.path.expanduser("~/.local/share/matrix/voice.log"))
-os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+LOG_PATH = os.environ.get("MATRIX_VOICE_LOG", "/var/log/matrix/voice.log")
+try:
+    os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+except Exception:
+    LOG_PATH = "/tmp/matrix-voice.log"
 
 def _log(msg):
     try:
@@ -27,7 +30,7 @@ def norm(s):
     return ''.join(ch for ch in s if ch.isalnum() or ch.isspace()).strip()
 
 ALIASES = {
-    "matrix": ["matrix","matriz","matrics","metris","metrix","maytrix","maitrex","madris","matri"],
+    "matrix": ["matrix","matriz"],
     "jarvis": ["jarvis","jarves","javis","garvis"],
     "mous": ["mous","mouse","maus","mauce"],
 }
@@ -49,7 +52,7 @@ wake_armed = True
 last_wake = 0.0
 
 def set_wake(name):
-    global wake_names
+    global wake_names, wake_rec
     parts = norm(name).split()
     ws = set()
     for p in parts:
@@ -61,6 +64,12 @@ def set_wake(name):
     if not ws:
         ws = {"matrix", "matriz"}
     wake_names = ws
+    try:
+        grammar = json.dumps([" ".join(sorted(ws))] + sorted(ws) + ["sim", "pare", "status", "silencio"])
+        wake_rec = KaldiRecognizer(model, 16000, grammar)
+        wake_rec.SetWords(False)
+    except Exception as e:
+        out("ERROR wake_grammar:" + str(e))
     out("STATE wake:" + ",".join(sorted(wake_names)))
 
 def reader():
@@ -93,6 +102,8 @@ try:
     model = Model(MODEL)
     rec = KaldiRecognizer(model, 16000)
     rec.SetWords(False)
+    wake_rec = KaldiRecognizer(model, 16000, json.dumps(sorted(wake_names) + ["sim", "pare", "status", "silencio"]))
+    wake_rec.SetWords(False)
 except Exception as e:
     out("ERROR model:" + str(e))
     sys.exit(2)
@@ -281,7 +292,14 @@ while True:
             armed = False
             out("STATE repouso")
     else:
-        heard = text if is_final else partial
+        wake_text = ""
+        if wake_armed:
+            if wake_rec.AcceptWaveform(data):
+                wake_text = json.loads(wake_rec.Result()).get("text", "").strip()
+            else:
+                wake_text = json.loads(wake_rec.PartialResult()).get("partial", "").strip()
+        full = text if is_final else partial
+        heard = full if contains_wake(full) else (wake_text or full)
         if wake_armed and heard and contains_wake(heard):
             now = time.time()
             if now - last_wake > 1.2:
@@ -290,6 +308,7 @@ while True:
                 rest = strip_wake(heard)
                 try:
                     rec.Reset()
+                    wake_rec.Reset()
                 except Exception:
                     pass
                 if rest and len(rest.split()) >= 2:

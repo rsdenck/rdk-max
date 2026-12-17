@@ -15,7 +15,11 @@ Window {
     property real mic: 0
     property string vState: "repouso"
     property bool speaking: false
+    property bool ready: false
+    property bool busy: false
+    property string partial: ""
     property real pulse: 0
+    property bool active: root.vState === "ouvindo" || root.vState === "pensando" || root.vState === "executando" || root.vState === "falando" || root.busy
 
     function syncTheme() {
         Theme.mode = (matrix.themeMode === "light") ? 1 : 0
@@ -46,6 +50,9 @@ Window {
         function onThemeModeChanged() { root.syncTheme() }
         function onMicLevelChanged() { root.mic = matrix.micLevel }
         function onVoiceStateChanged() { root.vState = matrix.voiceState }
+        function onVoiceReadyChanged() { root.ready = matrix.voiceReady }
+        function onPartialChanged() { root.partial = matrix.partial }
+        function onBusyChanged() { root.busy = matrix.busy }
         function onReplyReady(text) { root.speaking = true; replyClear.restart() }
         function onWakeDetected() { root.speaking = false }
         function onHeard(text) { root.speaking = false }
@@ -62,17 +69,18 @@ Window {
             var ar = Math.round(A.r*255), ag = Math.round(A.g*255), ab = Math.round(A.b*255)
             var B = Theme.accent2
             var br = Math.round(B.r*255), bgc = Math.round(B.g*255), bb = Math.round(B.b*255)
-            var active = (root.vState === "ouvindo" || root.vState === "executando" || matrix.busy)
+            var active = root.active
             var level = root.mic
             var baseR = Math.min(cx,cy) * 0.40
+            var boost = root.vState === "pensando" || root.vState === "executando" ? 1.9 : (root.vState === "falando" ? 1.6 : 1.0)
 
             for (var i=0; i<4; i++) {
                 var ph = root.pulse + i * 0.75
-                var r = baseR + 10 + i*7 + Math.sin(ph*1.3) * (active ? 7 + level*16 : 4) + (active ? level*6 : 0)
+                var r = baseR + 10 + i*7 + Math.sin(ph*1.3) * (active ? (7 + level*16)*boost : 4) + (active ? level*6*boost : 0)
                 ctx.beginPath()
                 ctx.arc(cx, cy, r, 0, Math.PI*2)
-                ctx.strokeStyle = "rgba(" + ar + "," + ag + "," + ab + "," + (active ? (0.22 - i*0.04) : (0.10 - i*0.02)) + ")"
-                ctx.lineWidth = 1.2
+                ctx.strokeStyle = "rgba(" + ar + "," + ag + "," + ab + "," + (active ? (0.34 - i*0.05) : (0.10 - i*0.02)) + ")"
+                ctx.lineWidth = active ? 2.0 : 1.2
                 ctx.stroke()
             }
 
@@ -85,6 +93,17 @@ Window {
                 ctx.arc(px, py, active ? 2.0 : 1.3, 0, Math.PI*2)
                 ctx.fillStyle = "rgba(" + br + "," + bgc + "," + bb + "," + (active ? 0.65 : 0.28) + ")"
                 ctx.fill()
+            }
+
+            if (root.vState === "pensando" || root.vState === "executando") {
+                for (var q=0; q<2; q++) {
+                    var a0 = root.pulse * (q ? -1.6 : 2.4) + q * Math.PI
+                    ctx.beginPath()
+                    ctx.arc(cx, cy, baseR + 22 + q*8, a0, a0 + Math.PI*0.75)
+                    ctx.strokeStyle = "rgba(" + br + "," + bgc + "," + bb + ",0.85)"
+                    ctx.lineWidth = 3.2
+                    ctx.stroke()
+                }
             }
 
             if (root.vState === "ouvindo") {
@@ -107,9 +126,9 @@ Window {
         width: root.orbSize * 0.62
         height: root.orbSize * 0.62
         animate: true
-        voiceState: root.vState === "ouvindo" ? "Ouvindo" : (matrix.busy ? "Executando" : (root.vState === "falha" ? "Falha" : (root.speaking ? "Falando" : "Repouso")))
+        voiceState: root.vState === "ouvindo" ? "Ouvindo" : (root.vState === "pensando" ? "Pensando" : (root.vState === "executando" || root.busy ? "Executando" : (root.vState === "falando" ? "Falando" : (root.vState === "falha" ? "Falha" : (root.speaking ? "Falando" : "Repouso")))))
         inputLevel: root.mic
-        outputLevel: root.speaking ? 0.75 : 0.0
+        outputLevel: root.speaking || root.vState === "falando" ? 0.9 : 0.0
     }
 
     MouseArea {
