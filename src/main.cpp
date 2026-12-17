@@ -75,8 +75,11 @@ class MatrixBridge : public QObject {
 
   QProcess speech;
   QProcess voice;
+  QProcess tts;
   QProcess shell;
   QByteArray vbuf;
+  QByteArray tbuf;
+  bool ttsReady = false;
   double m_level = 0;
   QString m_partial;
   QString m_state = "repouso";
@@ -85,7 +88,9 @@ class MatrixBridge : public QObject {
   bool m_busy = false;
   QString m_name = "Matrix";
   QString m_accent = "#19E28C";
-  QString m_ttsVoice = "pt-br";
+  QString m_ttsVoice = "pf_dora";
+  QString m_ttsEngine = "kokoro";
+  double m_ttsSpeed = 1.0;
   int m_ttsRate = 175;
   int m_ttsPitch = 50;
   QString m_theme = "dark";
@@ -112,9 +117,16 @@ class MatrixBridge : public QObject {
     if (m_name.isEmpty()) m_name = "Matrix";
     m_accent = getS("accent", m_accent).trimmed();
     m_ttsVoice = getS("tts_voice", m_ttsVoice).trimmed();
+    m_ttsEngine = getS("tts_engine", m_ttsEngine).trimmed();
     m_theme = getS("theme_mode", m_theme).trimmed();
     m_ttsRate = o.value("tts_rate").toInt(m_ttsRate);
     m_ttsPitch = o.value("tts_pitch").toInt(m_ttsPitch);
+    m_ttsSpeed = o.value("tts_speed").toDouble(m_ttsSpeed);
+    // migra vozes antigas/inválidas para Kokoro (sempre feminina pf_dora por padrão)
+    if (m_ttsVoice == "pt-br+m3") { m_ttsVoice = "pm_alex"; }
+    else if (!m_ttsVoice.startsWith("pf_") && !m_ttsVoice.startsWith("pm_")) { m_ttsVoice = "pf_dora"; }
+    m_ttsEngine = "kokoro";
+    if (m_ttsSpeed <= 0) m_ttsSpeed = 1.0;
   }
 
   bool saveConfigPatch(const QJsonObject &patch) {
@@ -185,18 +197,24 @@ class MatrixBridge : public QObject {
       if (!c.isEmpty()) { applyAccent(c); say("Cor alterada."); return true; }
     }
 
-    // voice
-    if (s.contains("voz")) {
-      if (s.contains("femin") || s.contains("mulher") || s.contains("female")) { applyVoice("pt-br+f3", m_ttsRate, 60); say("Voz feminina ativada."); return true; }
-      if (s.contains("mascul") || s.contains("homem") || s.contains("male")) { applyVoice("pt-br+m3", m_ttsRate, 35); say("Voz masculina ativada."); return true; }
-      if (s.contains("rapida") || s.contains("rápida") || s.contains("fast")) { applyVoice(m_ttsVoice, qMin(450,m_ttsRate+35), m_ttsPitch); say("Vou falar mais rápido."); return true; }
-      if (s.contains("lenta") || s.contains("devagar") || s.contains("slow")) { applyVoice(m_ttsVoice, qMax(80,m_ttsRate-35), m_ttsPitch); say("Vou falar mais devagar."); return true; }
-      if (s.contains("normal") || s.contains("padrao") || s.contains("padrão") || s.contains("default")) { applyVoice("pt-br", 175, 50); say("Voz padrão restaurada."); return true; }
-      QRegularExpression voiceRe("(?:voz)\\s*(?:para|pra|=)?\\s*([a-z0-9+\\-]+)");
+    // voice (Kokoro: pf_dora feminina / pm_alex masculina)
+    bool wantsMale = s.contains("mascul") || s.contains("homem") || s.contains("male") || s.contains("de homem");
+    bool wantsFemale = s.contains("femin") || s.contains("mulher") || s.contains("female") || s.contains("de mulher") || s.contains("ela");
+    bool hasVoz = s.contains("voz") || s.contains("falar") || s.contains("fale");
+    if (hasVoz && (wantsMale || wantsFemale)) {
+      if (wantsMale) { applyTtsVoice("pm_alex", "kokoro", m_ttsSpeed); say("Voz masculina ativada."); }
+      else { applyTtsVoice("pf_dora", "kokoro", m_ttsSpeed); say("Voz feminina ativada."); }
+      return true;
+    }
+    if (hasVoz) {
+      if (s.contains("rapida") || s.contains("rápida") || s.contains("fast") || s.contains("veloz")) { applyTtsSpeed(qMin(1.6, m_ttsSpeed + 0.2)); say("Vou falar mais rápido."); return true; }
+      if (s.contains("lenta") || s.contains("devagar") || s.contains("slow")) { applyTtsSpeed(qMax(0.6, m_ttsSpeed - 0.2)); say("Vou falar mais devagar."); return true; }
+      if (s.contains("normal") || s.contains("padrao") || s.contains("padrão") || s.contains("default")) { applyTtsVoice("pf_dora", "kokoro", 1.0); say("Voz padrão restaurada."); return true; }
+      QRegularExpression voiceRe("(?:voz)\\s*(?:para|pra|=)?\\s*(pf_[a-z]+|pm_[a-z]+)");
       auto vm = voiceRe.match(s);
       if (vm.hasMatch()) {
         QString v = vm.captured(1).trimmed();
-        if (v.size() >= 2 && v != "do" && v != "da") { applyVoice(v, m_ttsRate, m_ttsPitch); say(QString("Voz alterada para %1.").arg(v)); return true; }
+        applyTtsVoice(v, "kokoro", m_ttsSpeed); say(QString("Voz alterada para %1.").arg(v)); return true;
       }
     }
 
@@ -229,6 +247,16 @@ class MatrixBridge : public QObject {
     saveConfigPatch(QJsonObject{{"tts_voice", m_ttsVoice}, {"tts_rate", m_ttsRate}, {"tts_pitch", m_ttsPitch}});
     emit ttsVoiceChanged();
   }
+  void applyTtsVoice(const QString &voice, const QString &engine, double speed) {
+    m_ttsVoice = voice; m_ttsEngine = engine; m_ttsSpeed = speed;
+    saveConfigPatch(QJsonObject{{"tts_voice", m_ttsVoice}, {"tts_engine", m_ttsEngine}, {"tts_speed", m_ttsSpeed}});
+    emit ttsVoiceChanged();
+  }
+  void applyTtsSpeed(double speed) {
+    m_ttsSpeed = speed;
+    saveConfigPatch(QJsonObject{{"tts_speed", m_ttsSpeed}});
+    emit ttsVoiceChanged();
+  }
   void applyTheme(const QString &mode) {
     m_theme = mode;
     saveConfigPatch(QJsonObject{{"theme_mode", m_theme}});
@@ -255,7 +283,13 @@ class MatrixBridge : public QObject {
           QString tv = set.value("tts_voice").toString().trimmed();
           int tr = set.value("tts_rate").toInt(m_ttsRate);
           int tp = set.value("tts_pitch").toInt(m_ttsPitch);
-          if(!tv.isEmpty()){ applyVoice(tv,tr,tp); didConfig = true; }
+          if(!tv.isEmpty()){
+            if (tv == "pf_dora" || tv == "pm_alex" || tv.startsWith("pf_") || tv.startsWith("pm_")) applyTtsVoice(tv, "kokoro", m_ttsSpeed);
+            else if (tv == "feminina" || tv == "mulher" || tv == "female") applyTtsVoice("pf_dora", "kokoro", m_ttsSpeed);
+            else if (tv == "masculina" || tv == "homem" || tv == "male") applyTtsVoice("pm_alex", "kokoro", m_ttsSpeed);
+            else applyVoice(tv,tr,tp);
+            didConfig = true;
+          }
         }
         if (set.contains("theme")) { QString t = set.value("theme").toString().trimmed(); if(!t.isEmpty()){ applyTheme(t); didConfig = true; } }
       }
@@ -435,6 +469,72 @@ class MatrixBridge : public QObject {
     voice.start(py, QStringList{"-u", script});
   }
 
+  void startTts() {
+    if (tts.state() == QProcess::Running) return;
+    QString home = QDir::homePath();
+    QStringList candidates;
+    candidates << QCoreApplication::applicationDirPath() + "/voice/tts_worker.py";
+    candidates << QCoreApplication::applicationDirPath() + "/../voice/tts_worker.py";
+    candidates << QCoreApplication::applicationDirPath() + "/../share/matrix/voice/tts_worker.py";
+    candidates << QDir(home).filePath(".local/share/matrix/voice/tts_worker.py");
+    candidates << "/usr/local/share/matrix/voice/tts_worker.py";
+    candidates << "/usr/share/matrix/voice/tts_worker.py";
+    candidates << "/opt/app/voice/tts_worker.py";
+    QString script;
+    for (const QString &c : candidates) { if (QFile::exists(c)) { script = c; break; } }
+    if (script.isEmpty()) { logLine("tts_start: script não encontrado"); return; }
+
+    QString py = "python3";
+    QString venvPy = QDir(home).filePath(".local/share/matrix/venv/bin/python");
+    if (QFile::exists(venvPy)) py = venvPy;
+
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert("MATRIX_TTS_VOICE", m_ttsVoice);
+    env.insert("MATRIX_TTS_ENGINE", m_ttsEngine);
+    env.insert("MATRIX_TTS_SPEED", QString::number(m_ttsSpeed));
+    env.insert("PYTHONUNBUFFERED", "1");
+    const QString uid = QString::number(getuid());
+    if (!env.contains("XDG_RUNTIME_DIR")) env.insert("XDG_RUNTIME_DIR", QString("/run/user/%1").arg(uid));
+    if (!env.contains("PULSE_SERVER")) env.insert("PULSE_SERVER", QString("unix:/run/user/%1/pulse/native").arg(uid));
+    tts.setProcessEnvironment(env);
+    tts.setProcessChannelMode(QProcess::SeparateChannels);
+    connect(&tts, &QProcess::readyReadStandardOutput, this, &MatrixBridge::readTts);
+    connect(&tts, &QProcess::readyReadStandardError, this, [this]{
+      const QString err = QString::fromUtf8(tts.readAllStandardError()).trimmed();
+      if (!err.isEmpty() && !err.contains("UserWarning") && !err.contains("FutureWarning")) { logLine("tts_err: " + err.left(300)); }
+    });
+    connect(&tts, QOverload<int,QProcess::ExitStatus>::of(&QProcess::finished), this, [this](int code, QProcess::ExitStatus){
+      ttsReady = false;
+      logLine(QString("tts_exit:%1").arg(code));
+      if (m_state == "falando") { m_state = "repouso"; emit voiceStateChanged(); }
+      QTimer::singleShot(2000, this, [this]{ startTts(); });
+    });
+    logLine("tts_start: " + py + " " + script + " voice=" + m_ttsVoice + " engine=" + m_ttsEngine);
+    tts.start(py, QStringList{"-u", script});
+  }
+
+  void readTts() {
+    tbuf += tts.readAllStandardOutput();
+    int nl;
+    while ((nl = tbuf.indexOf('\n')) >= 0) {
+      QString line = QString::fromUtf8(tbuf.left(nl)).trimmed();
+      tbuf.remove(0, nl + 1);
+      if (line.isEmpty()) continue;
+      QJsonDocument d = QJsonDocument::fromJson(line.toUtf8());
+      if (!d.isObject()) continue;
+      QJsonObject o = d.object();
+      QString ev = o.value("event").toString();
+      if (ev == "ready") { ttsReady = true; logLine("tts_ready engine=" + o.value("engine").toString()); }
+      else if (ev == "model_loaded") { logLine("tts_model_loaded"); }
+      else if (ev == "start") { m_state = "falando"; emit voiceStateChanged(); }
+      else if (ev == "done") {
+        if (!o.value("ok").toBool(false)) logLine("tts_falha ms=" + QString::number(o.value("ms").toInt()));
+        if (m_state == "falando") { m_state = "repouso"; emit voiceStateChanged(); }
+      }
+      else if (ev == "warn") { logLine("tts_warn: " + o.value("msg").toString()); }
+    }
+  }
+
   void readVoice() {
     vbuf += voice.readAllStandardOutput();
     int nl;
@@ -488,9 +588,11 @@ public:
       handleAiReply(res);
     });
     startVoice();
+    startTts();
   }
   ~MatrixBridge() override {
     if (voice.state() != QProcess::NotRunning) { voice.write("QUIT\n"); voice.waitForFinished(400); voice.kill(); }
+    if (tts.state() != QProcess::NotRunning) { tts.write("QUIT\n"); tts.waitForFinished(400); tts.kill(); }
     if (speech.state() != QProcess::NotRunning) { speech.kill(); speech.waitForFinished(200); }
   }
 
@@ -528,9 +630,29 @@ public:
     s = s.trimmed();
     if (s.isEmpty()) return;
     m_state = "falando"; emit voiceStateChanged();
+    // Kokoro (voz neural humana) via worker persistente; fallback espeak-ng
+    if (m_ttsEngine == "kokoro" && tts.state() == QProcess::Running) {
+      QJsonObject req;
+      req["text"] = s;
+      req["voice"] = m_ttsVoice;
+      req["speed"] = m_ttsSpeed;
+      QByteArray b = QJsonDocument(req).toJson(QJsonDocument::Compact);
+      tts.write(b + "\n");
+      return;
+    }
+    if (m_ttsEngine == "kokoro" && tts.state() != QProcess::Running) { startTts(); }
+    // fallback espeak-ng (robótico, rápido)
     if (speech.state() != QProcess::NotRunning) { speech.kill(); speech.waitForFinished(100); }
+    QString ev = m_ttsVoice;
+    // mapeia vozes Kokoro para espeak em caso de fallback
+    if (ev == "pf_dora") ev = "pt-br+f3";
+    else if (ev == "pm_alex") ev = "pt-br+m3";
+    else if (!ev.startsWith("pt")) ev = "pt-br";
+    int rate = m_ttsRate;
+    int pitch = m_ttsPitch;
+    if (m_ttsSpeed != 1.0) { rate = qBound(80, (int)(175 * m_ttsSpeed), 450); }
     QStringList args;
-    args << "-v" << m_ttsVoice << "-s" << QString::number(m_ttsRate) << "-p" << QString::number(m_ttsPitch) << s;
+    args << "-v" << ev << "-s" << QString::number(rate) << "-p" << QString::number(pitch) << s;
     speech.start("espeak-ng", args);
   }
 
@@ -631,6 +753,10 @@ public:
   }
   Q_INVOKABLE void setVoice(QString voice, int rate=-1, int pitch=-1) {
     voice = voice.trimmed(); if (voice.isEmpty()) return;
+    // vozes Kokoro (neural)
+    if (voice == "pf_dora" || voice == "pm_alex" || voice.startsWith("pf_") || voice.startsWith("pm_")) {
+      applyTtsVoice(voice, "kokoro", m_ttsSpeed); say("Voz alterada."); return;
+    }
     if (rate < 0) rate = m_ttsRate;
     if (pitch < 0) pitch = m_ttsPitch;
     applyVoice(voice, rate, pitch); say("Voz alterada.");

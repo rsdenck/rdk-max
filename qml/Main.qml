@@ -20,6 +20,12 @@ Window {
     property string partial: ""
     property real pulse: 0
     property bool active: root.vState === "ouvindo" || root.vState === "pensando" || root.vState === "executando" || root.vState === "falando" || root.busy
+    // flutuação pela tela
+    property real targetX: 0
+    property real targetY: 0
+    property bool floating: true
+    property bool dragging: false
+    property real floatPhase: Math.random() * 100
 
     function syncTheme() {
         Theme.mode = (matrix.themeMode === "light") ? 1 : 0
@@ -28,15 +34,52 @@ Window {
         Theme.accentDeep = Qt.darker(matrix.accent, 1.7)
     }
 
+    function newTarget() {
+        var margin = 30
+        var maxX = Math.max(margin, Screen.width - width - margin)
+        var maxY = Math.max(margin, Screen.height - height - margin)
+        targetX = margin + Math.random() * (maxX - margin)
+        targetY = margin + Math.random() * (maxY - margin)
+    }
+
     Component.onCompleted: {
         syncTheme()
         root.x = Screen.width - width - 32
         root.y = Screen.height - height - 64
+        root.newTarget()
     }
 
     Timer {
         interval: 40; running: true; repeat: true
         onTriggered: { root.pulse += 0.065; if (root.pulse > Math.PI*2) root.pulse -= Math.PI*2; waveCanvas.requestPaint() }
+    }
+
+    // movimento flutuante pela tela inteira
+    Timer {
+        interval: 20; running: true; repeat: true
+        onTriggered: {
+            if (root.dragging || !root.floating) return
+            root.floatPhase += 0.02
+            var dx = root.targetX - root.x
+            var dy = root.targetY - root.y
+            var dist = Math.sqrt(dx*dx + dy*dy)
+            var speed = root.active ? 2.4 : 1.0
+            // leve ondulação senoidal para movimento natural
+            var wob = Math.sin(root.floatPhase * 1.7) * 0.4
+            if (dist < 8) {
+                root.newTarget()
+            } else {
+                root.x += (dx/dist) * speed + wob
+                root.y += (dy/dist) * speed + Math.cos(root.floatPhase * 1.3) * 0.3
+            }
+            // mantém dentro da tela
+            var maxX = Screen.width - root.width
+            var maxY = Screen.height - root.height
+            if (root.x < 0) root.x = 0
+            if (root.y < 0) root.y = 0
+            if (root.x > maxX) root.x = maxX
+            if (root.y > maxY) root.y = maxY
+        }
     }
     Timer {
         id: replyClear
@@ -132,22 +175,30 @@ Window {
     }
 
     MouseArea {
+        id: ma
         anchors.fill: parent
         hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
         property point clickPos: Qt.point(0,0)
-        property bool dragging: false
-        onPressed: function(mouse) { clickPos = Qt.point(mouse.x, mouse.y); dragging = false }
+        onPressed: function(mouse) { clickPos = Qt.point(mouse.x, mouse.y); root.dragging = false }
         onPositionChanged: function(mouse) {
             if (pressed) {
                 var dx = mouse.x - clickPos.x
                 var dy = mouse.y - clickPos.y
-                if (Math.abs(dx) > 3 || Math.abs(dy) > 3) dragging = true
-                if (dragging) { root.x += dx; root.y += dy }
+                if (Math.abs(dx) > 3 || Math.abs(dy) > 3) root.dragging = true
+                if (root.dragging) {
+                    root.x += dx; root.y += dy
+                    clickPos = Qt.point(mouse.x, mouse.y)
+                    root.targetX = root.x; root.targetY = root.y
+                }
             }
         }
+        onReleased: function(mouse) {
+            if (root.dragging) { root.newTarget() }
+            root.dragging = false
+        }
         onClicked: function(mouse) {
-            if (!dragging) {
+            if (!root.dragging) {
                 if (root.vState === "ouvindo") matrix.disarm()
                 else matrix.listen()
             }
