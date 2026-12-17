@@ -1,0 +1,21 @@
+[Unit]
+Description=Matrix AI voice assistant
+After=graphical-session.target pipewire.service pulseaudio.service
+Wants=graphical-session.target
+
+[Service]
+Type=simple
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=%h/.Xauthority
+Environment=XDG_RUNTIME_DIR=/run/user/%U
+Environment=PULSE_SERVER=unix:/run/user/%U/pulse/native
+Environment=QT_QPA_PLATFORM=xcb
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/matrix
+Restart=always
+RestartSec=3
+StandardOutput=append:/var/log/matrix/max.log
+StandardError=append:/var/log/matrix/max.log
+
+[Install]
+WantedBy=default.target

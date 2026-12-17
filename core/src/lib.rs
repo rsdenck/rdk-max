@@ -31,7 +31,7 @@ impl Default for Config {
             tts_rate: 175,
             tts_pitch: 50,
             nvidia_api_key: String::new(),
-            nvidia_model: "meta/llama-3.1-70b-instruct".into(),
+            nvidia_model: "qwen/qwen4-35b-a3b".into(),
             language: "pt-BR".into(),
         }
     }
@@ -244,13 +244,17 @@ pub fn ask_nvidia(prompt: &str, context_json: &str) -> AiReply {
 fn build_system_prompt(cfg: &Config) -> String {
     let mut s = String::new();
     s.push_str(&format!("Você é {}, um assistente de controle TOTAL do Linux. Você pode ver, diagnosticar e operar tudo no computador do usuário.\n", cfg.assistant_name));
-    s.push_str("Responda SEMPRE em JSON válido (sem markdown) no formato:\n");
-    s.push_str("{\"say\":\"fala curta ao usuário\",\"actions\":[{\"cmd\":\"comando bash\",\"root\":false,\"set\":{\"name\":\"...\",\"accent\":\"#RRGGBB\",\"tts_voice\":\"pt-br\",\"tts_rate\":175,\"tts_pitch\":50,\"theme\":\"dark\"}}]}\n");
+    s.push_str("Responda SEMPRE e SOMENTE com JSON válido (sem markdown, sem texto fora do JSON) neste formato exato:\n");
+    s.push_str("{\"say\":\"fala curta ao usuário\",\"actions\":[{\"cmd\":\"comando bash\",\"root\":false}]}\n");
+    s.push_str("Para mudar config use set: {\"say\":\"ok\",\"actions\":[{\"set\":{\"name\":\"Jarvis\",\"accent\":\"#00D4FF\",\"tts_voice\":\"pt-br+f3\"}}]}\n");
     s.push_str("REGRAS IMPORTANTES:\n");
     s.push_str("- Você DEVE agir: transforme pedidos em comandos reais em actions[]. Prefira executar a apenas explicar.\n");
     s.push_str("- Você tem acesso completo: pode abrir apps, criar/editar arquivos, gerenciar rede, containers, serviços, processos, pacotes, tudo.\n");
     s.push_str("- CONTROLE DE DESKTOP/TELA: use xdotool (clicar, digitar, teclas, mover mouse), wmctrl (janelas), xrandr (listar/controlar monitores HDMI/VGA/eDP/DP), scrot/import para screenshot. Você pode navegar por TODA a tela e por todas as telas/monitores.\n");
     s.push_str("- AUDIO: use pactl/wpctl/amixer para controlar todas as entradas e saídas de som (volume, mute, trocar dispositivo, listar sinks/sources).\n");
+    s.push_str("- Para ABRIR APP: retorne cmd como: nohup firefox >/dev/null 2>&1 & disown (substitua firefox pelo app). Use o nome do executável.\n");
+    s.push_str("- Para PERGUNTAS/DIAGNÓSTICO: execute comandos e depois responda com o resultado em say.\n");
+    s.push_str("- Use SEMPRE o formato actions com campo cmd. NUNCA use type/name/open_application.\n");
     s.push_str("- Exemplos: abrir app e operar -> 'nohup podman-desktop >/dev/null 2>&1 & disown' e depois xdotool para interagir; wifi lento -> nmcli dev wifi list; iw dev; ping -c 5 8.8.8.8; ip route; journalctl -u NetworkManager -n 80 --no-pager.\n");
     s.push_str("- Para múltiplas etapas, retorne vários actions na ordem correta (serão executados em sequência e a saída será mostrada ao usuário).\n");
     s.push_str("- Para abrir apps GUI use: nohup <app> >/dev/null 2>&1 & disown (ex: nohup podman-desktop >/dev/null 2>&1 & disown).\n");
@@ -269,11 +273,9 @@ fn build_system_prompt(cfg: &Config) -> String {
 
 fn parse_ai_reply(content: &str, prompt: &str, cfg: &Config) -> AiReply {
     let trimmed = content.trim();
-    // try direct json
     if let Ok(r) = serde_json::from_str::<AiReply>(trimmed) {
         return normalize_reply(r);
     }
-    // try extract json block
     if let Some(start) = trimmed.find('{') {
         if let Some(end) = trimmed.rfind('}') {
             if end > start {
@@ -281,14 +283,38 @@ fn parse_ai_reply(content: &str, prompt: &str, cfg: &Config) -> AiReply {
                 if let Ok(r) = serde_json::from_str::<AiReply>(slice) {
                     return normalize_reply(r);
                 }
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(slice) {
+                    let say = v.get("say").and_then(|x| x.as_str()).unwrap_or("Ok.").to_string();
+                    let mut actions: Vec<Action> = vec![];
+                    if let Some(arr) = v.get("actions").and_then(|x| x.as_array()) {
+                        for a in arr {
+                            let typ = a.get("type").and_then(|x| x.as_str()).unwrap_or("").to_lowercase();
+                            let name = a.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                            let app = a.get("app").and_then(|x| x.as_str()).unwrap_or("");
+                            let cmd = a.get("cmd").or_else(|| a.get("command")).and_then(|x| x.as_str()).unwrap_or("");
+                            if !cmd.is_empty() {
+                                actions.push(Action { cmd: Some(cmd.to_string()), root: a.get("root").and_then(|x| x.as_bool()), set: None });
+                            } else if (typ.contains("open") || typ.contains("launch") || typ.contains("app")) && (!name.is_empty() || !app.is_empty()) {
+                                let target = if !name.is_empty() { name } else { app };
+                                let safe = target.replace('"', "").replace('\'', "").replace(';', " ").replace('|', " ");
+                                actions.push(Action { cmd: Some(format!("nohup {} >/dev/null 2>&1 & disown", safe)), root: Some(false), set: None });
+                            } else if (typ.contains("run") || typ.contains("shell") || typ.contains("exec")) && !name.is_empty() {
+                                actions.push(Action { cmd: Some(name.to_string()), root: a.get("root").and_then(|x| x.as_bool()), set: None });
+                            } else if a.get("set").is_some() {
+                                let set: Option<ActionSet> = serde_json::from_value(a.get("set").cloned().unwrap_or_default()).ok();
+                                actions.push(Action { cmd: None, root: None, set });
+                            }
+                        }
+                    }
+                    return normalize_reply(AiReply { say, actions });
+                }
             }
         }
     }
-    // fallback: plain text becomes speech
     let say = trimmed.lines().next().unwrap_or("Entendido.").trim().to_string();
-    // heuristic: if prompt looks like a shell request and content looks like a command, not safe to guess
+    let reply = AiReply { say: if say.is_empty() { "Entendido.".into() } else { truncate(&say, 500) }, actions: vec![] };
     let _ = (prompt, cfg);
-    AiReply { say: if say.is_empty() { "Entendido.".into() } else { truncate(&say, 500) }, actions: vec![] }
+    reply
 }
 
 fn normalize_reply(mut r: AiReply) -> AiReply {
@@ -303,17 +329,24 @@ fn normalize_reply(mut r: AiReply) -> AiReply {
 
 fn local_fallback(prompt: &str, _cfg: &Config, reason: &str) -> AiReply {
     let lower = prompt.to_lowercase();
-    // minimal offline helpfulness
-    let say = if lower.contains("hora") {
-        let now = Command::new("date").arg("+%H:%M").output().ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-        if now.is_empty() { format!("Não consegui consultar a NVIDIA ({reason}).") } else { format!("Agora são {now}.") }
-    } else if lower.contains("status") || lower.contains("sistema") {
-        format!("Modo local ativo. {reason}")
-    } else {
-        format!("Não consegui usar a IA NVIDIA agora ({reason}). Mas posso executar comandos locais pelo terminal.")
-    };
-    AiReply { say, actions: vec![] }
+    // quick offline actions
+    if lower.contains("abrir") || lower.contains("abre") || lower.contains("open") {
+        let app = lower.split_whitespace().last().unwrap_or("").trim_matches(|c:char| !c.is_alphanumeric() && c!='-' && c!='_');
+        let map = [("firefox","firefox"),("navegador","firefox"),("chrome","google-chrome"),("terminal","gnome-terminal"),("arquivos","nautilus"),("calculadora","gnome-calculator"),("podman","podman-desktop")];
+        for (k,v) in map.iter() {
+            if lower.contains(k) {
+                return AiReply { say: format!("Abrindo {}.", k), actions: vec![Action{cmd:Some(format!("nohup {} >/dev/null 2>&1 & disown", v)), root:Some(false), set:None}] };
+            }
+        }
+        if !app.is_empty() && app.len() > 2 {
+            return AiReply { say: format!("Abrindo {}.", app), actions: vec![Action{cmd:Some(format!("nohup {} >/dev/null 2>&1 & disown", app)), root:Some(false), set:None}] };
+        }
+    }
+    if lower.contains("hora") {
+        let now = Command::new("date").arg("+%H:%M").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        if !now.is_empty() { return AiReply { say: format!("Agora são {}.", now), actions: vec![] }; }
+    }
+    AiReply { say: format!("Sem conexão com a IA agora ({}). Tente de novo.", truncate(reason, 80)), actions: vec![] }
 }
 
 fn truncate(s: &str, n: usize) -> String {

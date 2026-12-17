@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  rust-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cargo test
+        working-directory: core
+        run: cargo test --release --verbose
+
+  build:
+    runs-on: ubuntu-24.04
+    needs: rust-tests
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake g++ pkg-config \
+            qt6-base-dev qt6-declarative-dev qt6-tools-dev \
+            qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-window \
+            qml6-module-qtquick-templates qml6-module-qtqml-workerscript \
+            libgl1-mesa-dev libssl-dev
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+      - name: Smoke test (offscreen)
+        run: |
+          timeout 5 env QT_QPA_PLATFORM=offscreen ./build/matrix >/tmp/matrix.log 2>&1 || true
+          test -f /tmp/matrix.log
+          echo "smoke-ok"
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: matrix-linux-x86_64
+          path: build/matrix

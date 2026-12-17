@@ -51,6 +51,28 @@ class MatrixBridge : public QObject {
   Q_PROPERTY(QString metrics READ metrics NOTIFY metricsChanged)
   Q_PROPERTY(QString themeMode READ themeMode NOTIFY themeModeChanged)
 
+  void logLine(const QString &msg) {
+    const QString dir = QStringLiteral("/var/log/matrix");
+    QDir().mkpath(dir);
+    const QString path = dir + "/max.log";
+    QFile f(path);
+    if (f.open(QIODevice::Append | QIODevice::Text)) {
+      f.write(QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss ").toUtf8());
+      f.write(msg.toUtf8());
+      f.write("\n");
+      f.close();
+    } else {
+      const QString home = QDir::homePath() + "/.local/share/matrix";
+      QDir().mkpath(home);
+      QFile f2(home + "/matrix.log");
+      if (f2.open(QIODevice::Append | QIODevice::Text)) {
+        f2.write(QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss ").toUtf8());
+        f2.write(msg.toUtf8());
+        f2.write("\n");
+      }
+    }
+  }
+
   QProcess speech;
   QProcess voice;
   QProcess shell;
@@ -372,8 +394,12 @@ class MatrixBridge : public QObject {
     QStringList candidates;
     candidates << QCoreApplication::applicationDirPath() + "/voice/matrix_listen.py";
     candidates << QCoreApplication::applicationDirPath() + "/../voice/matrix_listen.py";
+    candidates << QCoreApplication::applicationDirPath() + "/../../voice/matrix_listen.py";
+    candidates << QCoreApplication::applicationDirPath() + "/../share/matrix/voice/matrix_listen.py";
     candidates << QDir(home).filePath(".local/share/matrix/voice/matrix_listen.py");
+    candidates << "/usr/local/share/matrix/voice/matrix_listen.py";
     candidates << "/usr/share/matrix/voice/matrix_listen.py";
+    candidates << "/opt/app/voice/matrix_listen.py";
     QString script;
     for (const QString &c : candidates) { if (QFile::exists(c)) { script = c; break; } }
     if (script.isEmpty()) return;
@@ -384,18 +410,29 @@ class MatrixBridge : public QObject {
 
     m_started = true;
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-    env.insert("RDK_AURORA_MODEL", QDir(home).filePath(".local/share/matrix/model"));
-    env.insert("MATRIX_MODEL", QDir(home).filePath(".local/share/matrix/model"));
+    const QString model = QDir(home).filePath(".local/share/matrix/model");
+    env.insert("RDK_AURORA_MODEL", model);
+    env.insert("MATRIX_MODEL", model);
     env.insert("MATRIX_WAKE_NAME", m_name);
-    if (!env.contains("XDG_RUNTIME_DIR")) env.insert("XDG_RUNTIME_DIR", QString("/run/user/%1").arg(getuid()));
-    if (!env.contains("PULSE_SERVER")) env.insert("PULSE_SERVER", QString("unix:/run/user/%1/pulse/native").arg(getuid()));
+    env.insert("PYTHONUNBUFFERED", "1");
+    const QString uid = QString::number(getuid());
+    if (!env.contains("XDG_RUNTIME_DIR")) env.insert("XDG_RUNTIME_DIR", QString("/run/user/%1").arg(uid));
+    if (!env.contains("PULSE_SERVER")) env.insert("PULSE_SERVER", QString("unix:/run/user/%1/pulse/native").arg(uid));
+    if (!env.contains("DBUS_SESSION_BUS_ADDRESS")) env.insert("DBUS_SESSION_BUS_ADDRESS", QString("unix:path=/run/user/%1/bus").arg(uid));
     voice.setProcessEnvironment(env);
     voice.setProcessChannelMode(QProcess::SeparateChannels);
     connect(&voice, &QProcess::readyReadStandardOutput, this, &MatrixBridge::readVoice);
-    connect(&voice, QOverload<int,QProcess::ExitStatus>::of(&QProcess::finished), this, [this](int, QProcess::ExitStatus){
-      m_ready = false; m_started = false; emit voiceReadyChanged(); m_state = "repouso"; emit voiceStateChanged();
+    connect(&voice, &QProcess::readyReadStandardError, this, [this]{
+      const QString err = QString::fromUtf8(voice.readAllStandardError()).trimmed();
+      if (!err.isEmpty()) { logLine("voice_err: " + err); }
     });
-    voice.start(py, QStringList{script});
+    connect(&voice, QOverload<int,QProcess::ExitStatus>::of(&QProcess::finished), this, [this](int code, QProcess::ExitStatus){
+      logLine(QString("voice_exit:%1").arg(code));
+      m_ready = false; m_started = false; emit voiceReadyChanged(); m_state = "repouso"; emit voiceStateChanged();
+      QTimer::singleShot(1500, this, [this]{ startVoice(); });
+    });
+    logLine("voice_start: " + py + " " + script);
+    voice.start(py, QStringList{"-u", script});
   }
 
   void readVoice() {
@@ -405,13 +442,16 @@ class MatrixBridge : public QObject {
       QString line = QString::fromUtf8(vbuf.left(nl)).trimmed();
       vbuf.remove(0, nl + 1);
       if (line.isEmpty()) continue;
-      if (line == "READY") { m_ready = true; emit voiceReadyChanged(); syncWakeName(); }
+      if (line == "READY") { m_ready = true; emit voiceReadyChanged(); syncWakeName(); logLine("voice_ready"); }
       else if (line.startsWith("LEVEL ")) { bool ok=false; double v=line.mid(6).toDouble(&ok); if(ok && qAbs(v-m_level)>0.005){ m_level=v; emit micLevelChanged(); } }
       else if (line.startsWith("PART ")) { m_partial = line.mid(5); emit partialChanged(); }
+      else if (line.startsWith("FINAL ")) { logLine("final: " + line.mid(6)); }
       else if (line.startsWith("WAKE")) {
         m_partial.clear(); emit partialChanged();
         m_state = "ouvindo"; emit voiceStateChanged();
         emit wakeDetected();
+        say("Sim?");
+        logLine("wake");
       }
       else if (line.startsWith("TEXT ")) {
         QString t = line.mid(5).trimmed();
@@ -419,16 +459,18 @@ class MatrixBridge : public QObject {
         if (!t.isEmpty()) {
           m_state = "executando"; emit voiceStateChanged();
           emit heard(t);
+          logLine("cmd_voice: " + t);
           processInput(t, true);
           if (m_state != "ouvindo") { m_state = "repouso"; emit voiceStateChanged(); }
         }
       }
       else if (line.startsWith("STATE ")) {
         QString st = line.mid(6).trimmed();
-        if (st.startsWith("wake:")) { /* info */ }
+        if (st.startsWith("wake:")) { logLine("wake_set:" + st.mid(5)); }
+        else if (st.startsWith("source:")) { logLine("source:" + st.mid(7)); }
         else { m_state = st; emit voiceStateChanged(); }
       }
-      else if (line.startsWith("ERROR ")) { emit actionLog(QString("[voz] %1").arg(line)); m_state = "falha"; emit voiceStateChanged(); }
+      else if (line.startsWith("ERROR ")) { emit actionLog(QString("[voz] %1").arg(line)); logLine(line); }
     }
   }
 
@@ -466,9 +508,11 @@ public:
     if (voice.state() == QProcess::Running && m_ready) {
       voice.write("ARM\n");
       m_state = "ouvindo"; emit voiceStateChanged();
+      logLine("manual_listen");
     } else {
       m_state = m_started ? "carregando" : "falha"; emit voiceStateChanged();
-      emit actionLog("[voz] microfone indisponível (verifique modelo Vosk em ~/.local/share/matrix/model e parecord). Digite o comando.");
+      logLine("listen_unavailable");
+      emit actionLog("[voz] microfone indisponível. Verifique modelo em ~/.local/share/matrix/model.");
     }
   }
   Q_INVOKABLE void disarm() {
@@ -498,21 +542,20 @@ public:
     const QString t = text.trimmed();
     if (t.isEmpty()) return;
     emit userText(t, fromVoice);
-    // local config intents always win (works by voice)
-    if (tryLocalIntent(t)) return;
-    // local quick commands
+    logLine(QString("input(%1): %2").arg(fromVoice ? "voice" : "text", t));
+    if (tryLocalIntent(t)) { logLine("local_intent"); return; }
     const QString n = normalize(t);
     if (n == "parar" || n == "pare" || n == "silencio" || n == "silêncio") {
       if (speech.state()!=QProcess::NotRunning) speech.kill();
-      say(""); // noop
       m_lastReply = "Silêncio."; emit lastReplyChanged(); emit replyReady(m_lastReply);
+      logLine("silence");
       return;
     }
     if (n == "status" || n == "status do sistema") {
       tick();
       const QStringList parts = m_metrics.split('|');
       QString msg = QString("CPU %1, RAM %2, rede %3.").arg(parts.value(0), parts.value(1), parts.value(2));
-      m_lastReply = msg; emit lastReplyChanged(); emit replyReady(msg); say(msg); return;
+      m_lastReply = msg; emit lastReplyChanged(); emit replyReady(msg); say(msg); logLine("status_local"); return;
     }
     askAI(t);
   }
@@ -649,6 +692,9 @@ int main(int argc, char *argv[]) {
   QStringList qmlCandidates;
   qmlCandidates << appDir + "/qml/Main.qml";
   qmlCandidates << appDir + "/../qml/Main.qml";
+  qmlCandidates << appDir + "/../share/matrix/qml/Main.qml";
+  qmlCandidates << QDir::homePath() + "/.local/share/matrix/qml/Main.qml";
+  qmlCandidates << "/usr/local/share/matrix/qml/Main.qml";
   qmlCandidates << "/usr/share/matrix/qml/Main.qml";
   QString qmlPath;
   for (const QString &c : qmlCandidates) { if (QFile::exists(c)) { qmlPath = c; break; } }

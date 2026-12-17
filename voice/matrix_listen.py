@@ -1,9 +1,17 @@
 #!/usr/bin/env python3
-# Matrix voice listener: wake-word + command capture (Vosk offline)
-import os, sys, json, math, struct, subprocess, threading, unicodedata
+# Matrix voice listener: wake word + command capture (Vosk offline)
+import os, sys, json, math, struct, subprocess, threading, unicodedata, time, shutil
 
-MODEL = os.environ.get("MATRIX_MODEL") or os.environ.get("RDK_AURORA_MODEL",
-       os.path.expanduser("~/.local/share/matrix/model"))
+MODEL = os.environ.get("MATRIX_MODEL") or os.path.expanduser("~/.local/share/matrix/model")
+LOG_PATH = os.environ.get("MATRIX_VOICE_LOG", os.path.expanduser("~/.local/share/matrix/voice.log"))
+os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+
+def _log(msg):
+    try:
+        with open(LOG_PATH, "a", buffering=1) as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+    except Exception:
+        pass
 
 def out(line):
     try:
@@ -11,32 +19,49 @@ def out(line):
         sys.stdout.flush()
     except Exception:
         pass
+    _log(line)
 
 def norm(s):
     s = s.lower().strip()
     s = ''.join(c for c in unicodedata.normalize('NFD', s) if unicodedata.category(c) != 'Mn')
     return ''.join(ch for ch in s if ch.isalnum() or ch.isspace()).strip()
 
+ALIASES = {
+    "matrix": ["matrix","matriz","matrics","metris","metrix","maytrix","maitrex","madris","matri"],
+    "jarvis": ["jarvis","jarves","javis","garvis"],
+    "mous": ["mous","mouse","maus","mauce"],
+}
+
 wake_names = set()
 env_name = os.environ.get("MATRIX_WAKE_NAME", "matrix")
 for p in norm(env_name).split():
     if len(p) >= 3:
         wake_names.add(p)
+        for k, vals in ALIASES.items():
+            if p == k or p in vals or k.startswith(p[:4]):
+                wake_names.update(vals)
 if not wake_names:
-    wake_names = {"matrix"}
+    wake_names = {"matrix", "matriz"}
 
 armed = False
 need_reset = False
-wake_armed = True  # always listen for wake word
+wake_armed = True
 last_wake = 0.0
 
 def set_wake(name):
     global wake_names
     parts = norm(name).split()
-    ws = {p for p in parts if len(p) >= 3}
-    if ws:
-        wake_names = ws
-        out("STATE wake:" + ",".join(sorted(wake_names)))
+    ws = set()
+    for p in parts:
+        if len(p) >= 3:
+            ws.add(p)
+            for k, vals in ALIASES.items():
+                if p == k or p in vals or k.startswith(p[:4]):
+                    ws.update(vals)
+    if not ws:
+        ws = {"matrix", "matriz"}
+    wake_names = ws
+    out("STATE wake:" + ",".join(sorted(wake_names)))
 
 def reader():
     global armed, need_reset, wake_armed
@@ -69,29 +94,118 @@ try:
     rec = KaldiRecognizer(model, 16000)
     rec.SetWords(False)
 except Exception as e:
-    out("ERROR " + str(e))
+    out("ERROR model:" + str(e))
     sys.exit(2)
 
-cmd = os.environ.get("MATRIX_CAPTURE") or os.environ.get("RDK_AURORA_CAPTURE",
-      "parecord --raw --format=s16le --rate=16000 --channels=1")
-try:
-    proc = subprocess.Popen(cmd.split(), stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, bufsize=0)
-except Exception as e:
-    out("ERROR " + str(e))
-    sys.exit(3)
+def list_sources():
+    env = os.environ.copy()
+    sources = []
+    try:
+        r = subprocess.run(["pactl", "list", "short", "sources"], capture_output=True, text=True, timeout=3, env=env)
+        for line in r.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                sources.append(parts[1])
+    except Exception:
+        pass
+    return sources
 
-out("READY")
-out("STATE wake:" + ",".join(sorted(wake_names)))
+def detect_candidates():
+    env = os.environ.copy()
+    cmd = os.environ.get("MATRIX_CAPTURE")
+    if cmd:
+        return [(cmd.split(), "env:MATRIX_CAPTURE")]
+    sources = list_sources()
+    def is_input(name):
+        n = name.lower()
+        if "monitor" in n:
+            return False
+        return any(k in n for k in ["input","mic","source","analog","usb","bluez","headset","hw","alsa","pipewire","pulse"])
+    preferred = None
+    try:
+        r = subprocess.run(["pactl", "get-default-source"], capture_output=True, text=True, timeout=3, env=env)
+        ds = r.stdout.strip()
+        if ds and ds.lower() != "@default_source@":
+            preferred = ds
+    except Exception:
+        pass
+    ordered = []
+    if preferred:
+        ordered.append(preferred)
+    for s in sources:
+        if is_input(s) and s not in ordered:
+            ordered.append(s)
+    for s in sources:
+        if s not in ordered and "monitor" not in s.lower():
+            ordered.append(s)
+    # include monitors last (they are also sound inputs)
+    for s in sources:
+        if s not in ordered:
+            ordered.append(s)
+
+    candidates = []
+    if shutil.which("parec"):
+        candidates.append((["parec","--raw","--format=s16le","--rate=16000","--channels=1","--device=@DEFAULT_SOURCE@"], "parec-default-source"))
+        for s in ordered:
+            candidates.append((["parec","--raw","--format=s16le","--rate=16000","--channels=1","--device="+s], "parec:"+s))
+        candidates.append((["parec","--raw","--format=s16le","--rate=16000","--channels=1"], "parec-default"))
+    if shutil.which("parecord"):
+        candidates.append((["parecord","--raw","--format=s16le","--rate=16000","--channels=1","-"], "parecord-default"))
+        for s in ordered:
+            candidates.append((["parecord","--device="+s,"--raw","--format=s16le","--rate=16000","--channels=1","-"], "parecord:"+s))
+    if shutil.which("pw-record"):
+        candidates.append((["pw-record","--format=s16","--rate=16000","--channels=1","-"], "pw-default"))
+        for s in ordered:
+            candidates.append((["pw-record","--target",s,"--format=s16","--rate=16000","--channels=1","-"], "pw:"+s))
+    if shutil.which("arecord"):
+        candidates.append((["arecord","-q","-t","raw","-f","S16_LE","-r","16000","-c","1","-"], "arecord-default"))
+    if not candidates:
+        candidates.append((None, "none"))
+    return candidates
+
+def open_capture():
+    candidates = detect_candidates()
+    last_err = "none"
+    for cmd, desc in candidates:
+        if not cmd:
+            continue
+        out("STATE source_try:" + desc)
+        _log("CAPTURE_CMD=" + " ".join(cmd))
+        try:
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+            # probe: ensure it produces data
+            time.sleep(0.25)
+            if p.poll() is not None:
+                last_err = "exit:" + desc
+                continue
+            chunk = p.stdout.read(640)
+            if not chunk:
+                try: p.kill()
+                except Exception: pass
+                last_err = "nodata:" + desc
+                continue
+            # push back by keeping chunk? easier: we just return proc and handle first chunk loss (tiny)
+            # store probe chunk on proc
+            p._probe_chunk = chunk
+            return p, desc, candidates
+        except Exception as e:
+            last_err = str(e)
+            continue
+    out("ERROR no-audio-capture:" + last_err)
+    return None, last_err, candidates
 
 def contains_wake(text):
     t = norm(text)
     if not t:
         return False
-    # match any wake token as word
-    words = set(t.split())
+    words = t.split()
     for w in wake_names:
-        if w in words or w in t:
+        if w in words:
+            return True
+        for tok in words:
+            if len(tok) >= 4 and len(w) >= 4 and (tok.startswith(w[:4]) or w.startswith(tok[:4])):
+                return True
+        if len(w) >= 5 and w in t:
             return True
     return False
 
@@ -99,27 +213,47 @@ def strip_wake(text):
     t = text.strip()
     n = norm(t)
     words = n.split()
-    # remove wake words from original roughly by rebuilding without matching tokens
-    # simple: if the whole thing is basically just the wake word, return empty
     remaining = [w for w in words if w not in wake_names]
     if not remaining:
         return ""
-    # try to remove wake name from original text (case-insensitive, accent-insensitive approx by token positions)
-    # fallback: return original
     orig_words = t.split()
     if len(orig_words) == len(words):
-        kept = [orig_words[i] for i,w in enumerate(words) if w not in wake_names]
+        kept = [orig_words[i] for i, w in enumerate(words) if w not in wake_names]
         return " ".join(kept).strip(" ,.!?:;")
     return t
 
-import time
+proc, src_desc, candidates = open_capture()
+out("READY")
+out("STATE wake:" + ",".join(sorted(wake_names)))
+
+candidate_idx = 0
+last_data = time.time()
 
 while True:
-    data = proc.stdout.read(3200)
+    if proc is None:
+        time.sleep(2)
+        proc, src_desc, candidates = open_capture()
+        if proc is None:
+            continue
+        out("STATE source:" + src_desc)
+
+    probe = getattr(proc, "_probe_chunk", None)
+    if probe:
+        proc._probe_chunk = None
+        data = probe + proc.stdout.read(3200 - len(probe))
+    else:
+        data = proc.stdout.read(3200)
     if not data:
         out("ERROR captura encerrada")
-        break
-    now = time.time()
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        proc = None
+        time.sleep(1)
+        continue
+
+    last_data = time.time()
 
     if armed and need_reset:
         try:
@@ -134,6 +268,8 @@ while True:
     if rec.AcceptWaveform(data):
         text = json.loads(rec.Result()).get("text", "").strip()
         is_final = True
+        if text:
+            out("FINAL " + text)
     else:
         partial = json.loads(rec.PartialResult()).get("partial", "").strip()
 
@@ -145,32 +281,24 @@ while True:
             armed = False
             out("STATE repouso")
     else:
-        # wake detection
         heard = text if is_final else partial
         if wake_armed and heard and contains_wake(heard):
-            # debounce
-            if now - last_wake > 1.5:
+            now = time.time()
+            if now - last_wake > 1.2:
                 last_wake = now
                 out("WAKE " + heard)
-                # if there is extra content beyond wake word in final text, treat as command
-                if is_final and text:
-                    rest = strip_wake(text)
-                    try:
-                        rec.Reset()
-                    except Exception:
-                        pass
-                    if rest:
-                        out("TEXT " + rest)
-                    else:
-                        armed = True
-                        need_reset = True
-                        out("STATE ouvindo")
+                rest = strip_wake(heard)
+                try:
+                    rec.Reset()
+                except Exception:
+                    pass
+                if rest and len(rest.split()) >= 2:
+                    out("TEXT " + rest)
                 else:
                     armed = True
                     need_reset = True
                     out("STATE ouvindo")
 
-    # level meter
     n = len(data) // 2
     if n:
         vals = struct.unpack("<%dh" % n, data[:n*2])
