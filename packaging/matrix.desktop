@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Matrix
+Comment=AI voice assistant for Linux (Matrix)
+Exec=matrix
+Icon=matrix
+Terminal=false
+Categories=Utility;Accessibility;AudioVideo;
+Keywords=AI;voice;assistant;matrix;
+StartupNotify=true

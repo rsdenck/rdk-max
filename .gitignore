@@ -1,0 +1,7 @@
+/build/
+/dist/
+/core/target/
+**/*.o
+**/*.a
+CMakeCache.txt
+CMakeFiles/

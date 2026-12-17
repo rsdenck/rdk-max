@@ -1,0 +1,13 @@
+# CRIAR UM APP PARA LINUX (.deb & .rpm)
+--------------------------------------------------
+- BASEADO NO AI-FIRST 
+- USANDO O ESTILO DO RDKOS: /opt/rdkos/
+- porém apenas o estilo do APP ( usando QML e RUST )
+----------------------------------------------------------------
+- app: deve ser capaz de controlar qualquer coisas no linux (usando comandos de voz) a partir do autofalante ou do microfone)
+- o app será nativamente integrado ao build da nvidia: build.nvidia.com
+- token: nvapi-REDACTED
+- A IA DEVE TER ACESSO COMPLETO AOS APPS NO LINUX (TODOS) E ATÉ MESMO INSTALAR QUALQUER APP!
+- A BASE DO APP É RUST E O VISUAL Ŕ QML + QT
+- O ICONDE DO APP PODE USAR O MESMO DO RDKOS
+- Iremos chamaar o app de: matrix
