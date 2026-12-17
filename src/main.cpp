@@ -626,12 +626,8 @@ public:
   }
   Q_INVOKABLE bool voiceAvailable() const { return m_ready; }
 
-  Q_INVOKABLE void say(QString s) {
-    s = s.trimmed();
-    if (s.isEmpty()) return;
-    m_state = "falando"; emit voiceStateChanged();
-    // Kokoro (voz neural humana) via worker persistente; fallback espeak-ng
-    if (m_ttsEngine == "kokoro" && tts.state() == QProcess::Running) {
+  void sendToTts(const QString &s, int attempt) {
+    if (tts.state() == QProcess::Running) {
       QJsonObject req;
       req["text"] = s;
       req["voice"] = m_ttsVoice;
@@ -640,20 +636,21 @@ public:
       tts.write(b + "\n");
       return;
     }
-    if (m_ttsEngine == "kokoro" && tts.state() != QProcess::Running) { startTts(); }
-    // fallback espeak-ng (robótico, rápido)
-    if (speech.state() != QProcess::NotRunning) { speech.kill(); speech.waitForFinished(100); }
-    QString ev = m_ttsVoice;
-    // mapeia vozes Kokoro para espeak em caso de fallback
-    if (ev == "pf_dora") ev = "pt-br+f3";
-    else if (ev == "pm_alex") ev = "pt-br+m3";
-    else if (!ev.startsWith("pt")) ev = "pt-br";
-    int rate = m_ttsRate;
-    int pitch = m_ttsPitch;
-    if (m_ttsSpeed != 1.0) { rate = qBound(80, (int)(175 * m_ttsSpeed), 450); }
-    QStringList args;
-    args << "-v" << ev << "-s" << QString::number(rate) << "-p" << QString::number(pitch) << s;
-    speech.start("espeak-ng", args);
+    // worker Kokoro indisponível: inicia e tenta novamente (sem voz robótica)
+    if (attempt < 6) {
+      startTts();
+      QTimer::singleShot(900, this, [this, s, attempt]{ sendToTts(s, attempt + 1); });
+    } else {
+      logLine("tts: worker Kokoro indisponível, fala descartada: " + s.left(60));
+    }
+  }
+
+  Q_INVOKABLE void say(QString s) {
+    s = s.trimmed();
+    if (s.isEmpty()) return;
+    m_state = "falando"; emit voiceStateChanged();
+    // SOMENTE voz humana neural (Kokoro). Sem fallback robótico.
+    sendToTts(s, 0);
   }
 
   Q_INVOKABLE void tick() {

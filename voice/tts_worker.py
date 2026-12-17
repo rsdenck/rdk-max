@@ -18,16 +18,11 @@ def out(obj):
     except Exception:
         pass
 
-def speak_espeak(text, voice, speed):
-    # fallback robótico
-    v = "pt-br"
-    rate = int(175 * speed)
-    subprocess.run(["espeak-ng", "-v", v, "-s", str(rate), text],
-                   capture_output=True)
-
 pipe = None
 def load_kokoro():
     global pipe
+    if pipe is not None:
+        return pipe
     from kokoro import KPipeline
     pipe = KPipeline(lang_code="p", device="cpu")
     return pipe
@@ -56,20 +51,21 @@ def speak_kokoro(text, voice, speed):
             pass
     return True
 
+# SOMENTE voz humana (Kokoro). Sem fallback robótico. Retry para falhas transitórias.
 def speak(text, voice, speed):
     voice = voice or DEFAULT_VOICE
     speed = speed or DEFAULT_SPEED
-    if ENGINE == "kokoro":
+    if ENGINE != "kokoro":
+        return False
+    last_err = None
+    for attempt in range(3):
         try:
             return speak_kokoro(text, voice, speed)
         except Exception as e:
-            out({"event": "warn", "msg": "kokoro falhou: %s" % e})
-            try:
-                return speak_espeak(text, voice, speed)
-            except Exception:
-                return False
-    elif ENGINE == "espeak":
-        return speak_espeak(text, voice, speed)
+            last_err = e
+            out({"event": "warn", "msg": "kokoro tentativa %d falhou: %s" % (attempt + 1, e)})
+            time.sleep(0.6)
+    out({"event": "warn", "msg": "kokoro falhou definitivamente: %s" % last_err})
     return False
 
 def main():
