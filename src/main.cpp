@@ -257,6 +257,27 @@ class MatrixBridge : public QObject {
     saveConfigPatch(QJsonObject{{"tts_speed", m_ttsSpeed}});
     emit ttsVoiceChanged();
   }
+  QString formatUptime(double seconds) const {
+    int h = int(seconds / 3600);
+    int m = int((seconds - h * 3600) / 60);
+    int s = int(seconds - h * 3600 - m * 60);
+    if (h > 0) return QString("%1h %2m %3s").arg(h).arg(m).arg(s);
+    if (m > 0) return QString("%1m %2s").arg(m).arg(s);
+    return QString("%1s").arg(s);
+  }
+  QString formatMetrics(const QString &raw) const {
+    if (raw.isEmpty()) return QString();
+    QStringList parts = raw.split('|');
+    if (parts.size() < 3) return raw;
+    QString cpu = parts[0].trimmed();
+    QString ram_pct = parts[1].trimmed();
+    QString net = parts[2].trimmed();
+    QStringList lines;
+    lines << QString("Processador: %1").arg(cpu);
+    lines << QString("Memória: %1 usada").arg(ram_pct);
+    if (net != "..." && !net.isEmpty()) lines << QString("Rede: %1").arg(net);
+    return lines.join("; ");
+  }
   void applyTheme(const QString &mode) {
     m_theme = mode;
     saveConfigPatch(QJsonObject{{"theme_mode", m_theme}});
@@ -677,9 +698,12 @@ public:
     }
     if (n == "status" || n == "status do sistema") {
       tick();
-      const QStringList parts = m_metrics.split('|');
-      QString msg = QString("CPU %1, RAM %2, rede %3.").arg(parts.value(0), parts.value(1), parts.value(2));
-      m_lastReply = msg; emit lastReplyChanged(); emit replyReady(msg); say(msg); logLine("status_local"); return;
+      QString formatted = formatMetrics(m_metrics);
+      if (!formatted.isEmpty()) {
+        QString msg = QString("Sistema: %1").arg(formatted);
+        m_lastReply = msg; emit lastReplyChanged(); emit replyReady(msg); say(msg); logLine("status_local"); return;
+      }
+      m_lastReply = "Sem informações de sistema."; emit lastReplyChanged(); emit replyReady(m_lastReply); say(m_lastReply); logLine("status_local"); return;
     }
     askAI(t);
   }
